@@ -91,6 +91,9 @@ class Simulation:
         self.seed_idx_count = 0
         self.seed_slots: dict[int, int] = {}
         self.seeds_dirty = True
+        # Основание организма: место, где появилось его первое семя. От него
+        # считается направление «наружу» при росте и ветвлении.
+        self.org_anchor: dict[int, tuple[int, int]] = {}
         self._next_seed_uid = 0
         self.next_org_id = 1
 
@@ -329,6 +332,14 @@ class Simulation:
         self.next_org_id += 1
         return org_id
 
+    def _anchor_for(self, org_id: int, y: int, x: int) -> tuple[int, int]:
+        """Вернуть основание организма, назначив его при отсутствии."""
+        anchor = self.org_anchor.get(org_id)
+        if anchor is None:
+            anchor = (int(y), int(x))
+            self.org_anchor[org_id] = anchor
+        return anchor
+
     def _rebuild_seed_index(self) -> None:
         """Пересобрать плоские индексы семян и слоты из списка состояний."""
         count = len(self.seeds)
@@ -376,6 +387,7 @@ class Simulation:
         seeds: list[SeedState] = []
         for y, x in zip(ys.tolist(), xs.tolist()):
             org_id = int(f.organism_id[y, x])
+            self._anchor_for(org_id, y, x)
             state = existing.pop((y, x, org_id), None)
             if state is None:
                 state = SeedState(
@@ -407,6 +419,9 @@ class Simulation:
         """Вызывать после resize/load/ручного изменения топологии."""
         self._ensure_scratch()
         self.seeds_dirty = True
+        # После загрузки/ручной сборки основания организмов неизвестны —
+        # берём позиции первых найденных семян.
+        self.org_anchor = {}
         self.refresh_seeds()
         self.workers_dirty = True
         self.alive_dirty = True
@@ -580,6 +595,9 @@ class Simulation:
             return False
 
         start, end = self.org_stem_ranges.get(state.org_id, (0, 0))
+        anchor_y, anchor_x = self._anchor_for(
+            state.org_id, state.y, state.x
+        )
         prefer_sparse = (
             self.rng.random() < state.genome.crowding_avoidance
         )
@@ -588,10 +606,17 @@ class Simulation:
             self.org_stem_idx,
             start,
             end,
+            anchor_y,
+            anchor_x,
             config.STEM,
             config.EMPTY,
             self.tick_count & 3,
             prefer_sparse,
+            config.GROWTH_OPEN_RADIUS,
+            config.GROWTH_DIST_WEIGHT,
+            config.GROWTH_OPEN_WEIGHT,
+            config.GROWTH_CROWD_WEIGHT,
+            config.GROWTH_SCAN_LIMIT,
         )
         if not found:
             return False
@@ -684,28 +709,13 @@ class Simulation:
         nx = (state.x + dx) % f.width
         return self._apply_seed_move(state, ny, nx, direction)
 
-    @staticmethod
-    def _move_order(
-        heading: int, turn: bool, swap_sides: bool = False
-    ) -> tuple[int, int, int, int]:
-        """Порядок проверки направлений: прямо, вбок, разворот."""
-        if heading < 2:
-            side_a, side_b = 2, 3
-        else:
-            side_a, side_b = 0, 1
-        if swap_sides:
-            side_a, side_b = side_b, side_a
-        back = heading ^ 1
-        if turn:
-            return side_a, heading, side_b, back
-        return heading, side_a, side_b, back
-
     def _seed_move_auto(self, state: SeedState) -> bool:
         """Сдвинуть семя по 4 направлениям, оставив на прежнем месте стебель.
 
-        Семя старается сохранять направление и поворачивает вбок только при
-        препятствии или изредка после прямого отрезка. Так стебли не
-        складываются в диагональные зигзаги.
+        Направление выбирается по оценке: свободное место впереди и вокруг,
+        расстояние от основания организма и бонус за прямое движение (или за
+        поворот, если после прямого отрезка выпал случайный поворот). Так семя
+        уходит наружу и не заворачивает в собственный след.
         """
         f = self.field
         if float(f.energy[state.y, state.x]) < config.SEED_MOVE_COST:
@@ -721,16 +731,34 @@ class Simulation:
             and state.straight_steps >= config.SEED_MIN_STRAIGHT
             and self.rng.random() < config.SEED_TURN_CHANCE
         )
-        order = self._move_order(heading, make_turn, bool(self.tick_count & 1))
-        found, ny, nx, direction = seed_kernels.find_move_target(
+        if heading < 2:
+            side_a, side_b = 2, 3
+        else:
+            side_a, side_b = 0, 1
+        if self.tick_count & 1:
+            side_a, side_b = side_b, side_a
+        back = heading ^ 1
+        anchor_y, anchor_x = self._anchor_for(
+            state.org_id, state.y, state.x
+        )
+        found, ny, nx, direction = seed_kernels.find_move_target_scored(
             f.cell_type,
             state.y,
             state.x,
+            anchor_y,
+            anchor_x,
+            heading,
+            side_a,
+            side_b,
+            back,
+            make_turn,
             config.EMPTY,
-            order[0],
-            order[1],
-            order[2],
-            order[3],
+            config.SEED_LOOKAHEAD,
+            config.SEED_OPEN_RADIUS,
+            config.SEED_DIST_WEIGHT,
+            config.SEED_OPEN_WEIGHT,
+            config.SEED_AHEAD_WEIGHT,
+            config.SEED_STRAIGHT_BONUS,
         )
         if not found:
             return False
@@ -753,19 +781,44 @@ class Simulation:
             return False
 
         start, end = self.org_stem_ranges.get(state.org_id, (0, 0))
-        found, ty, tx = seed_kernels.find_seed_target(
+        anchor_y, anchor_x = self._anchor_for(
+            state.org_id, state.y, state.x
+        )
+        own_seeds = [
+            s
+            for s in self.seeds
+            if s.org_id == state.org_id and self._seed_valid(s)
+        ]
+        own_y = np.fromiter(
+            (s.y for s in own_seeds), dtype=np.int32, count=len(own_seeds)
+        )
+        own_x = np.fromiter(
+            (s.x for s in own_seeds), dtype=np.int32, count=len(own_seeds)
+        )
+        found, ty, tx, direction = seed_kernels.find_seed_target(
             f.cell_type,
             self.org_stem_idx,
             start,
             end,
+            anchor_y,
+            anchor_x,
+            own_y,
+            own_x,
+            len(own_seeds),
             config.STEM,
             config.EMPTY,
             self.tick_count & 3,
+            config.BRANCH_SCAN_LIMIT,
+            config.BRANCH_SECTOR_PENALTY,
+            config.BRANCH_DIST_WEIGHT,
+            config.BRANCH_OPEN_WEIGHT,
+            config.BRANCH_CROWD_WEIGHT,
+            config.BRANCH_OUTWARD_WEIGHT,
         )
         if not found:
             # Запасной вариант: рядом с родительским семенем.
             offset = self.tick_count & 3
-            found, ty, tx, _ = seed_kernels.find_move_target(
+            found, ty, tx, direction = seed_kernels.find_move_target(
                 f.cell_type,
                 state.y,
                 state.x,
@@ -794,6 +847,9 @@ class Simulation:
             org_id=state.org_id,
             genome=genome.mutated(self.rng),
             generation=state.generation + 1,
+            # Новая ветка сразу идёт от стебля наружу, а не случайным курсом.
+            move_dir=direction if direction >= 0 else -1,
+            straight_steps=1,
         )
         self._append_seed_state(child)
         counts[0] += 1
@@ -819,14 +875,24 @@ class Simulation:
             return False
 
         start, end = self.org_stem_ranges.get(state.org_id, (0, 0))
+        anchor_y, anchor_x = self._anchor_for(
+            state.org_id, state.y, state.x
+        )
         found, ty, tx, direction = seed_kernels.find_shoot_target(
             f.cell_type,
             self.org_stem_idx,
             start,
             end,
+            anchor_y,
+            anchor_x,
             config.STEM,
             config.EMPTY,
             self.tick_count & 3,
+            config.BRANCH_SCAN_LIMIT,
+            config.BRANCH_DIST_WEIGHT,
+            config.BRANCH_OPEN_WEIGHT,
+            config.BRANCH_CROWD_WEIGHT,
+            config.BRANCH_OUTWARD_WEIGHT,
         )
         if not found:
             return False
@@ -883,6 +949,8 @@ class Simulation:
             or energy < config.SEED_TRAVEL_COST
         ):
             state.established = True
+            # Основание нового организма — место, где семя укоренилось.
+            self._anchor_for(state.org_id, state.y, state.x)
             return config.SEED_ACTION_ESTABLISH
 
         ny = (state.y + state.travel_dy) % f.height

@@ -234,6 +234,44 @@ class SeedActionTests(unittest.TestCase):
         self.assertEqual(len(sim.seeds), config.MAX_SEEDS_PER_ORGANISM)
         self.assertFalse(sim._seed_duplicate(sim.seeds[0]))
 
+    def test_duplicates_fan_out_from_anchor(self) -> None:
+        field = make_field(31, 31)
+        put_seed(field, 15, 5, energy=10_000.0, org=1)
+        # Стебель тянется вниз от семени к основанию организма.
+        for y in range(6, 16):
+            put_stem(field, 15, y, org=1)
+
+        sim = Simulation(field, rng_seed=5)
+        sim.org_anchor[1] = (15, 15)
+        sim.rebuild_bfs()
+        sim._refresh_org_counts()
+        sim.seeds[0].genome.duplicate_energy = 40.0
+
+        for _ in range(3):
+            self.assertTrue(sim._seed_duplicate(sim.seeds[0]))
+
+        children = sim.seeds[1:]
+        self.assertEqual(len(children), 3)
+        directions = set()
+        for child in children:
+            self.assertEqual(child.straight_steps, 1)
+            self.assertIn(child.move_dir, (0, 1, 2, 3))
+            directions.add(child.move_dir)
+            # Новая ветка стоит у стебля и не смотрит внутрь, к основанию.
+            self.assertTrue(
+                int(field.cell_type[(child.y + 1) % 31, child.x]) == config.STEM
+                or int(field.cell_type[(child.y - 1) % 31, child.x]) == config.STEM
+                or int(field.cell_type[child.y, (child.x + 1) % 31]) == config.STEM
+                or int(field.cell_type[child.y, (child.x - 1) % 31]) == config.STEM
+            )
+            vy = child.y - 15
+            vx = child.x - 15
+            step_y = -1 if child.move_dir == 0 else (1 if child.move_dir == 1 else 0)
+            step_x = -1 if child.move_dir == 2 else (1 if child.move_dir == 3 else 0)
+            self.assertGreater(vy * step_y + vx * step_x, 0)
+        # Ветки расходятся хотя бы в два разных направления.
+        self.assertGreaterEqual(len(directions), 2)
+
 
 class GenomeTests(unittest.TestCase):
     def test_mutation_stays_within_bounds(self) -> None:
