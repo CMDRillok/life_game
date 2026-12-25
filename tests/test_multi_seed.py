@@ -353,6 +353,8 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(stats["generation_max"], 1)
         self.assertGreater(stats["seed_energy"], 0.0)
         self.assertEqual(stats["counts"][config.SEED], 3)
+        self.assertEqual(stats["day_tick"], 0)
+        self.assertAlmostEqual(stats["photosynthesis"], 1.0, places=6)
 
 
 if __name__ == "__main__":

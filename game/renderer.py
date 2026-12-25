@@ -365,6 +365,13 @@ class Renderer:
                         config.HUD_FG,
                     ),
                     (
+                        f"Сутки: {sim_stats.get('day_tick', 0)}/"
+                        f"{config.DAY_CYCLE_TICKS}   "
+                        f"фотосинтез: "
+                        f"{sim_stats.get('photosynthesis', 1.0) * 100:.0f}%",
+                        config.HUD_FG,
+                    ),
+                    (
                         f"Семян: {sim_stats.get('seed_count', 0)} "
                         f"(энергия {sim_stats.get('seed_energy', 0.0):.1f})   "
                         f"организмов: {sim_stats.get('organism_count', 0)}   "

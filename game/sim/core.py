@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -1328,6 +1329,22 @@ class Simulation:
             self._seed_phase = False
         return acted
 
+    def day_tick(self) -> int:
+        """Номер тика внутри текущих суток."""
+        period = max(1, int(config.DAY_CYCLE_TICKS))
+        return self.tick_count % period
+
+    def photosynthesis_efficiency(self) -> float:
+        """Суточный множитель фотосинтеза: 1.0 в полдень, минимум в полночь."""
+        period = int(config.DAY_CYCLE_TICKS)
+        if period <= 0:
+            return float(config.PHOTOSYNTHESIS_MAX)
+        phase = (self.tick_count % period) / period
+        wave = 0.5 + 0.5 * math.cos(2.0 * math.pi * phase)
+        low = float(config.PHOTOSYNTHESIS_MIN)
+        high = float(config.PHOTOSYNTHESIS_MAX)
+        return low + (high - low) * wave
+
     def tick(self) -> int:
         f = self.field
         self._dead_seed_orgs.clear()
@@ -1352,6 +1369,7 @@ class Simulation:
             config.ORANGE,
             config.BLUE,
             config.GREEN_RATE,
+            self.photosynthesis_efficiency(),
             config.WORKER_CAPACITY,
             config.ORANGE_MAX_INTAKE,
             config.ORANGE_EFFICIENCY,
@@ -1493,6 +1511,8 @@ class Simulation:
         generations = [state.generation for state in self.seeds]
         return {
             "tick": self.tick_count,
+            "day_tick": self.day_tick(),
+            "photosynthesis": self.photosynthesis_efficiency(),
             "seed_energy": seed_energy,
             "seed_count": len(self.seeds),
             "organism_count": organism_count,

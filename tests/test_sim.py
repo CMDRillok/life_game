@@ -219,6 +219,78 @@ class ProductionTests(unittest.TestCase):
         self.assertAlmostEqual(float(field.soil_energy[4, 4]), 98.0, places=4)
 
 
+class PhotosynthesisCycleTests(unittest.TestCase):
+    def test_cycle_values_and_wrap(self) -> None:
+        field = make_field(5, 5)
+        sim = Simulation(field, seed_actions=False)
+
+        cases = (
+            (0, 0, 1.0),
+            (1250, 1250, 0.55),
+            (2500, 2500, 0.1),
+            (3750, 3750, 0.55),
+            (5000, 0, 1.0),
+            (6250, 1250, 0.55),
+        )
+        for tick, day_tick, expected in cases:
+            with self.subTest(tick=tick):
+                sim.tick_count = tick
+                self.assertEqual(sim.day_tick(), day_tick)
+                self.assertAlmostEqual(
+                    sim.photosynthesis_efficiency(), expected, places=6
+                )
+
+    def test_green_gains_ten_percent_at_night(self) -> None:
+        field = make_field(5, 5)
+        put_worker(field, 2, 2, config.GREEN)
+        put_support_stem(field, 3, 2)
+        put_seed(field, 4, 2)
+
+        sim = Simulation(field, seed_actions=False)
+        sim.tick_count = 2500
+        sim.tick()
+
+        self.assertAlmostEqual(
+            float(field.energy[2, 2]), config.GREEN_RATE * 0.1, places=5
+        )
+
+    def test_night_multiplier_stacks_with_crowding(self) -> None:
+        field = make_field(9, 9)
+        put_worker(field, 5, 5, config.GREEN, org=1)
+        put_support_stem(field, 5, 4, org=1)
+        put_seed(field, 5, 3, org=1)
+        put_seed(field, 6, 5, org=2)
+
+        sim = Simulation(field, seed_actions=False)
+        sim.tick_count = 2500
+        sim.tick()
+
+        expected = config.GREEN_RATE * config.GREEN_NEIGHBOR_EFFICIENCY[1] * 0.1
+        self.assertAlmostEqual(float(field.energy[5, 5]), expected, places=5)
+
+    def test_night_does_not_affect_orange_and_blue(self) -> None:
+        field = make_field(9, 9)
+        field.organic[2, 2] = 100.0
+        field.soil_energy[6, 6] = 100.0
+        put_worker(field, 3, 3, config.ORANGE, org=1)
+        put_support_stem(field, 4, 3, org=1)
+        put_seed(field, 5, 3, org=1)
+        put_worker(field, 5, 5, config.BLUE, org=2)
+        put_support_stem(field, 6, 5, org=2)
+        put_seed(field, 7, 5, org=2)
+
+        sim = Simulation(field, seed_actions=False)
+        sim.tick_count = 2500
+        sim.tick()
+
+        self.assertAlmostEqual(
+            float(field.energy[3, 3]), config.ORANGE_MAX_INTAKE, places=5
+        )
+        self.assertAlmostEqual(
+            float(field.energy[5, 5]), config.BLUE_MAX_INTAKE, places=5
+        )
+
+
 class DeathTests(unittest.TestCase):
     def test_orange_dies_without_organic_and_energy(self) -> None:
         field = make_field(7, 7)

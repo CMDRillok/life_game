@@ -33,6 +33,7 @@ def produce(
     orange_code: int,
     blue_code: int,
     green_rate: float,
+    photosynthesis: float,
     worker_capacity: float,
     orange_max_intake: float,
     orange_efficiency: float,
@@ -84,7 +85,7 @@ def produce(
 
             room = worker_capacity - energy[y, x]
             if room > 0.0 and efficiency > 0.0:
-                gain = green_rate * efficiency
+                gain = green_rate * efficiency * photosynthesis
                 if gain > room:
                     gain = room
                 if gain > 0.0:

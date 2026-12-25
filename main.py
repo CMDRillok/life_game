@@ -101,7 +101,9 @@ def _print_stats(sim: Simulation) -> None:
     stats = sim.stats()
     counts = stats["counts"]
     print(
-        f"тик {stats['tick']}: "
+        f"тик {stats['tick']} "
+        f"(сутки {stats['day_tick']}/{config.DAY_CYCLE_TICKS}, "
+        f"фотосинтез {stats['photosynthesis'] * 100:.0f}%): "
         f"семян {stats['seed_count']} "
         f"(энергия {stats['seed_energy']:.1f}), "
         f"организмов {stats['organism_count']}, "
