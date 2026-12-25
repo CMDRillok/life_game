@@ -11,11 +11,6 @@ from numba import njit
 
 
 @njit(cache=True, inline="always")
-def _is_worker(code: int, green: int, orange: int, blue: int) -> bool:
-    return code == green or code == orange or code == blue
-
-
-@njit(cache=True, inline="always")
 def _neighbor(x: int, y: int, direction: int, h: int, w: int) -> tuple[int, int]:
     """Сосед по направлению: 0 вверх, 1 вниз, 2 влево, 3 вправо."""
     if direction == 0:
@@ -43,24 +38,25 @@ def find_worker_target(
     stem_queue: np.ndarray,
     start: int,
     end: int,
-    green_code: int,
-    orange_code: int,
-    blue_code: int,
     stem_code: int,
     empty_code: int,
     direction_offset: int,
+    prefer_sparse: bool,
 ) -> tuple[int, int, int]:
     """Найти пустую клетку для работника рядом со стеблем организма.
 
     `stem_queue[start:end]` — стебли только этого организма в обратном порядке
     BFS: сначала самые дальние от семени, чтобы организм рос наружу.
-    Клетка не должна иметь других работников среди 8 соседей (включая
-    диагонали): так листья не ставятся вплотную. Стебли и семена не мешают.
-    Направления обходятся с поворотом на direction_offset.
+    Запрета на соседство работников нет. Если `prefer_sparse` истинно, ищется
+    свободная клетка без единого занятого 8-соседа (кроме стеблей) — именно
+    такие клетки дают зелёной 100% выработки. Если подходящей клетки нет,
+    работник не создаётся (семя может сходить в другое место). Иначе берётся
+    первая свободная клетка.
 
     Возвращает (found, y, x).
     """
     h, w = cell_type.shape
+
     for i in range(start, end):
         idx = stem_queue[i]
         sy = idx // w
@@ -74,32 +70,30 @@ def find_worker_target(
             if cell_type[ny, nx] != empty_code:
                 continue
 
-            blocked = False
+            if not prefer_sparse:
+                return 1, ny, nx
+
+            crowding = 0
             for dy in range(-1, 2):
+                wy = ny + dy
+                if wy < 0:
+                    wy = h - 1
+                elif wy >= h:
+                    wy = 0
                 for dx in range(-1, 2):
                     if dy == 0 and dx == 0:
                         continue
-                    wy = ny + dy
-                    if wy < 0:
-                        wy = h - 1
-                    elif wy >= h:
-                        wy = 0
                     wx = nx + dx
                     if wx < 0:
                         wx = w - 1
                     elif wx >= w:
                         wx = 0
-                    if _is_worker(
-                        cell_type[wy, wx], green_code, orange_code, blue_code
-                    ):
-                        blocked = True
-                        break
-                if blocked:
-                    break
-            if blocked:
-                continue
+                    ncode = cell_type[wy, wx]
+                    if ncode != empty_code and ncode != stem_code:
+                        crowding += 1
 
-            return 1, ny, nx
+            if crowding == 0:
+                return 1, ny, nx
 
     return 0, 0, 0
 

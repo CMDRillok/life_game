@@ -31,6 +31,10 @@ class Genome:
     orange_weight: float = 1.0
     blue_weight: float = 1.0
     move_bias: float = 0.15
+    # Вероятность, что при создании работника семя ищет клетку без занятых
+    # 8-соседей (кроме стеблей) вместо первой подходящей. Разреженные листья
+    # вырабатывают больше энергии, поэтому отбор должен поднимать этот ген.
+    crowding_avoidance: float = 0.35
     # Мутации при размножении слабые: реже и с меньшим шагом.
     mutation_rate: float = 0.04
     mutation_scale: float = 0.05
@@ -60,6 +64,11 @@ class Genome:
         """
         values = asdict(cls())
         for name, (low, high) in GENOME_BOUNDS.items():
+            if name == "crowding_avoidance":
+                # Сразу даём полный разброс 0..1: иначе стартовая популяция
+                # не содержит вариантов около 1 и отбору не из чего выбирать.
+                values[name] = float(rng.uniform(low, high))
+                continue
             span = (high - low) * spread
             value = float(values[name]) + float(rng.uniform(-span, span))
             values[name] = min(high, max(low, value))
@@ -125,6 +134,7 @@ GENOME_BOUNDS: dict[str, tuple[float, float]] = {
     "orange_weight": (0.0, 2.0),
     "blue_weight": (0.0, 2.0),
     "move_bias": (0.0, 1.0),
+    "crowding_avoidance": (0.0, 1.0),
     "mutation_rate": (0.0, 0.5),
     "mutation_scale": (0.0, 0.5),
 }

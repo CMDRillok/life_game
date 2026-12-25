@@ -93,20 +93,64 @@ class SeedCreateTests(unittest.TestCase):
             int(sim.worker_idx[0]), 6 * field.width + 4
         )
 
-    def test_worker_creation_blocked_by_worker_neighbor(self) -> None:
+    def test_worker_creation_allows_diagonal_neighbor(self) -> None:
         field = make_field(11, 11)
         put_seed(field, 5, 5, energy=80.0)
         put_stem(field, 5, 6)
         put_worker(field, 5, 7, config.GREEN)
 
         sim = Simulation(field)
-        # Оба свободных соседа стебля диагональны работнику: ставить
-        # нового работника вплотную нельзя.
+        sim.seeds[0].genome.crowding_avoidance = 0.0
+        # Запрета соседства нет: работник появляется вплотную.
+        self.assertTrue(sim.seed_create_auto(config.GREEN))
+        self.assertAlmostEqual(
+            float(field.energy[5, 5]),
+            80.0 - config.WORKER_CREATE_COST,
+            places=5,
+        )
+        self.assertEqual(int((field.cell_type == config.GREEN).sum()), 2)
+        sim.rebuild_workers()
+        self.assertEqual(sim.worker_count, 2)
+
+    def test_crowding_avoidance_prefers_free_side(self) -> None:
+        field = make_field(11, 11)
+        put_seed(field, 5, 5, energy=80.0)
+        put_stem(field, 6, 5)
+
+        sim = Simulation(field)
+        sim.seeds[0].genome.crowding_avoidance = 1.0
+        self.assertTrue(sim.seed_create_auto(config.GREEN))
+
+        # Соседи (4,6) и (6,6) диагональны семени (занятый сосед -> 50%),
+        # а (5,7) свободен со всех сторон (100%). Ген выбирает его.
+        self.assertEqual(int(field.cell_type[5, 7]), config.GREEN)
+        self.assertEqual(int(field.cell_type[4, 6]), config.EMPTY)
+        self.assertEqual(int(field.cell_type[6, 6]), config.EMPTY)
+
+    def test_crowding_avoidance_zero_uses_first_target(self) -> None:
+        field = make_field(11, 11)
+        put_seed(field, 5, 5, energy=80.0)
+        put_stem(field, 6, 5)
+
+        sim = Simulation(field)
+        sim.seeds[0].genome.crowding_avoidance = 0.0
+        self.assertTrue(sim.seed_create_auto(config.GREEN))
+
+        self.assertEqual(int(field.cell_type[4, 6]), config.GREEN)
+
+    def test_crowding_avoidance_skips_crowded_placement(self) -> None:
+        field = make_field(11, 11)
+        put_seed(field, 5, 5, energy=80.0)
+        put_stem(field, 5, 6)
+        put_worker(field, 5, 7, config.GREEN)
+
+        sim = Simulation(field)
+        sim.seeds[0].genome.crowding_avoidance = 1.0
+        # Оба свободных места диагональны работнику и семени: подходящей
+        # клетки с нулём занятых соседей нет, поэтому работник не строится.
         self.assertFalse(sim.seed_create_auto(config.GREEN))
         self.assertAlmostEqual(float(field.energy[5, 5]), 80.0, places=5)
         self.assertEqual(int((field.cell_type == config.GREEN).sum()), 1)
-        sim.rebuild_workers()
-        self.assertEqual(sim.worker_count, 1)
 
     def test_create_fails_without_energy(self) -> None:
         field = make_field(9, 9)
@@ -167,6 +211,7 @@ class SeedMoveTests(unittest.TestCase):
         sim = Simulation(field)
         sim.seeds[0].genome.move_bias = 0.0
         sim.seeds[0].genome.duplicate_threshold = 10_000.0
+        sim.seeds[0].genome.crowding_avoidance = 0.0
         action = sim.seed_step()
 
         # Трёх стеблей при нуле работников достаточно: семя стоит на месте,
@@ -293,9 +338,12 @@ class GrowthTests(unittest.TestCase):
         seed_demo(field)
         sim = Simulation(field, rng_seed=123)
         # Демо-семя стартует с 80 энергии; для проверки роста на 40 тиков
-        # даём запас, чтобы исход зависел от правил роста, а не от голода.
+        # даём запас и отключаем размножение, чтобы исход зависел только от
+        # роста организма, а не от случайного голода или отстрела.
         for state in sim.seeds:
-            field.energy[state.y, state.x] = 400.0
+            field.energy[state.y, state.x] = 10_000.0
+            state.genome.shoot_threshold = 1_000_000.0
+            state.genome.duplicate_threshold = 1_000_000.0
         stems_before = int((field.cell_type == config.STEM).sum())
 
         for _ in range(40):
@@ -332,16 +380,6 @@ class GrowthTests(unittest.TestCase):
                     adjacent = True
                     break
             self.assertTrue(adjacent)
-
-        # Работники не стоят вплотную друг к другу, включая диагонали.
-        worker_set = {(int(y), int(x)) for y, x in workers}
-        for y, x in workers:
-            for dy in (-1, 0, 1):
-                for dx in (-1, 0, 1):
-                    if dy == 0 and dx == 0:
-                        continue
-                    neighbor = ((int(y) + dy) % height, (int(x) + dx) % width)
-                    self.assertNotIn(neighbor, worker_set)
 
         self.assertFalse((field.energy < 0).any())
 

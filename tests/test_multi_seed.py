@@ -259,6 +259,7 @@ class GenomeTests(unittest.TestCase):
         genome = Genome()
         self.assertEqual(genome.shoot_threshold, 280.0)
         self.assertEqual(genome.duplicate_threshold, 180.0)
+        self.assertAlmostEqual(genome.crowding_avoidance, 0.35, places=5)
         self.assertAlmostEqual(genome.mutation_rate, 0.04, places=5)
         self.assertAlmostEqual(genome.mutation_scale, 0.05, places=5)
         self.assertEqual(config.SEED_SHOOT_COOLDOWN, 30)
@@ -275,6 +276,8 @@ class GenomeTests(unittest.TestCase):
         self.assertGreater(
             len({genome.shoot_threshold for genome in genomes}), 1
         )
+        avoidance = [genome.crowding_avoidance for genome in genomes]
+        self.assertGreater(max(avoidance) - min(avoidance), 0.5)
 
 
 class RandomStartTests(unittest.TestCase):

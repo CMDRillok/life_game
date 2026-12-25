@@ -580,17 +580,18 @@ class Simulation:
             return False
 
         start, end = self.org_stem_ranges.get(state.org_id, (0, 0))
+        prefer_sparse = (
+            self.rng.random() < state.genome.crowding_avoidance
+        )
         found, ty, tx = seed_kernels.find_worker_target(
             f.cell_type,
             self.org_stem_idx,
             start,
             end,
-            config.GREEN,
-            config.ORANGE,
-            config.BLUE,
             config.STEM,
             config.EMPTY,
             self.tick_count & 3,
+            prefer_sparse,
         )
         if not found:
             return False
