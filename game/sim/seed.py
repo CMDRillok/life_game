@@ -180,8 +180,9 @@ def find_worker_target(
     """Найти свободную клетку для работника на внешнем крае организма.
 
     `stem_queue[start:end]` — стебли только этого организма в обратном порядке
-    BFS (дальние от семян первыми). Чтобы листья появлялись у растущих концов,
-    перебор идёт с конца диапазона — от ближних к семенам стеблей.
+    BFS (дальние от семян первыми). Перебор идёт с начала диапазона — от
+    растущих концов к семени: там раньше находится свободное место, а
+    `scan_limit` не тратится на плотную внутреннюю часть организма.
 
     Запрета на соседство работников нет. Кандидат оценивается по расстоянию от
     основания организма (наружу), свободному месту вокруг и числу занятых
@@ -200,7 +201,7 @@ def find_worker_target(
     best_score = -1.0e18
     checked = 0
 
-    for i in range(end - 1, start - 1, -1):
+    for i in range(start, end):
         idx = stem_queue[i]
         sy = idx // w
         sx = idx - sy * w
@@ -213,33 +214,43 @@ def find_worker_target(
             if cell_type[ny, nx] != empty_code:
                 continue
 
-            open_count = 0
-            crowd = 0
-            for dy in range(-radius, radius + 1):
-                wy = ny + dy
-                if wy < 0:
-                    wy += h
-                elif wy >= h:
-                    wy -= h
-                for dx in range(-radius, radius + 1):
-                    if dy == 0 and dx == 0:
-                        continue
-                    wx = nx + dx
-                    if wx < 0:
-                        wx += w
-                    elif wx >= w:
-                        wx -= w
-                    code = cell_type[wy, wx]
-                    if code == empty_code:
-                        open_count += 1
-                    elif abs(dy) <= 1 and abs(dx) <= 1 and code != stem_code:
-                        crowd += 1
-
             checked += 1
-            if prefer_sparse and crowd > 0:
-                if checked >= scan_limit:
-                    break
-                continue
+            if prefer_sparse:
+                # Сначала дешёвая проверка 8 соседей: в плотной части
+                # организма большинство кандидатов отсеивается, не тратя
+                # время на окно открытого места.
+                crowd = _crowd_around(
+                    cell_type, ny, nx, empty_code, stem_code
+                )
+                if crowd > 0:
+                    if checked >= scan_limit:
+                        break
+                    continue
+                open_count = _open_space(
+                    cell_type, ny, nx, radius, empty_code
+                )
+            else:
+                open_count = 0
+                crowd = 0
+                for dy in range(-radius, radius + 1):
+                    wy = ny + dy
+                    if wy < 0:
+                        wy += h
+                    elif wy >= h:
+                        wy -= h
+                    for dx in range(-radius, radius + 1):
+                        if dy == 0 and dx == 0:
+                            continue
+                        wx = nx + dx
+                        if wx < 0:
+                            wx += w
+                        elif wx >= w:
+                            wx -= w
+                        code = cell_type[wy, wx]
+                        if code == empty_code:
+                            open_count += 1
+                        elif abs(dy) <= 1 and abs(dx) <= 1 and code != stem_code:
+                            crowd += 1
 
             score = (
                 _distance(ny, nx, anchor_y, anchor_x, h, w) * dist_weight

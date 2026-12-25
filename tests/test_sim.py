@@ -72,6 +72,23 @@ class BfsTests(unittest.TestCase):
         self.assertEqual(int(field.dist_seed[0, 2]), -1)
         self.assertEqual(int(field.dist_seed[1, 2]), -1)
 
+    def test_bfs_clears_cells_not_visited_by_new_pass(self) -> None:
+        field = make_field(10, 10)
+        put_seed(field, 2, 2)
+        put_stem(field, 3, 2)
+        put_stem(field, 4, 2)
+
+        sim = Simulation(field)
+        self.assertEqual(sim.rebuild_bfs(), 3)
+        self.assertEqual(int(field.dist_seed[2, 4]), 2)
+
+        # Дальний стебель исчез: его старая отметка должна сброситься, хотя
+        # полной перезаливки dist_seed теперь нет.
+        field.cell_type[2, 4] = config.EMPTY
+        self.assertEqual(sim.rebuild_bfs(), 2)
+        self.assertEqual(int(field.dist_seed[2, 3]), 1)
+        self.assertEqual(int(field.dist_seed[2, 4]), -1)
+
 
 class FlowTests(unittest.TestCase):
     def test_energy_moves_one_cell_per_tick(self) -> None:

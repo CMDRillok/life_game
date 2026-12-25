@@ -177,6 +177,9 @@ def prune_dead_stems(
     alive_idx: np.ndarray,
     alive_pos: np.ndarray,
     alive_count: int,
+    stem_idx: np.ndarray,
+    stem_pos: np.ndarray,
+    stem_count: int,
     stem_degree: np.ndarray,
     prune_queue: np.ndarray,
     tick: int,
@@ -189,7 +192,7 @@ def prune_dead_stems(
     death_organic: float,
     radius: int,
     toxic_threshold: float,
-) -> tuple[int, int, int]:
+) -> tuple[int, int, int, int]:
     """Удалить стебли, которые никуда не ведут или попали в токсичную почву.
 
     Стебель полезен, если он соединён с семенем и либо сам примыкает к
@@ -207,9 +210,11 @@ def prune_dead_stems(
     head = 0
     tail = 0
 
-    # Первый проход: степени и начальные кандидаты на удаление.
-    for i in range(alive_count):
-        idx = alive_idx[i]
+    # Первый проход: степени и начальные кандидаты на удаление. Идём только
+    # по списку стеблей, а не по всем живым клеткам (работников и семян
+    # может быть намного больше).
+    for i in range(stem_count):
+        idx = stem_idx[i]
         y = idx // w
         x = idx - y * w
         if cell_type[y, x] != stem_code:
@@ -378,82 +383,125 @@ def prune_dead_stems(
                     stem_degree[y, nx] = ndegree
 
     # Второй проход: удалить помеченные стебли и рассеять их энергию.
+    # Список стеблей сжимается на месте так же, как список живых клеток.
     died = 0
     i = 0
-    while i < alive_count:
-        idx = alive_idx[i]
+    while i < stem_count:
+        idx = stem_idx[i]
         y = idx // w
         x = idx - y * w
         code = cell_type[y, x]
 
-        if code == empty_code:
-            last = alive_idx[alive_count - 1]
-            alive_idx[i] = last
-            alive_pos[last] = i
-            alive_pos[idx] = -1
-            alive_count -= 1
+        if code != stem_code:
+            # Устаревшая запись (клетка уже не стебель): убираем из списка.
+            last = stem_idx[stem_count - 1]
+            stem_idx[i] = last
+            stem_pos[last] = i
+            stem_pos[idx] = -1
+            stem_count -= 1
             continue
 
-        if code == stem_code:
-            toxic = (
-                soil_energy[y, x] >= toxic_threshold
-                or organic[y, x] >= toxic_threshold
-            )
-            remove = False
-            if toxic:
-                # В токсичной почве стебель не выживает.
+        toxic = (
+            soil_energy[y, x] >= toxic_threshold
+            or organic[y, x] >= toxic_threshold
+        )
+        remove = False
+        if toxic:
+            # В токсичной почве стебель не выживает.
+            remove = True
+        elif stem_degree[y, x] == -1:
+            if dist_seed[y, x] < 0:
                 remove = True
-            elif stem_degree[y, x] == -1:
-                if dist_seed[y, x] < 0:
-                    remove = True
-                elif die_at[y, x] == 0:
-                    die_at[y, x] = tick + grace
-                elif tick >= die_at[y, x]:
-                    remove = True
-            else:
-                # Стебель снова стал полезным — снимаем отложенное удаление.
-                die_at[y, x] = 0
+            elif die_at[y, x] == 0:
+                die_at[y, x] = tick + grace
+            elif tick >= die_at[y, x]:
+                remove = True
+        else:
+            # Стебель снова стал полезным — снимаем отложенное удаление.
+            die_at[y, x] = 0
 
-            if remove:
-                spill = energy[y, x]
-                side = radius * 2 + 1
-                area = side * side
-                energy_part = spill / area if spill > 0.0 else 0.0
-                organic_part = death_organic / area
-                for dy in range(-radius, radius + 1):
-                    ny = _wrap(y + dy, h)
-                    for dx in range(-radius, radius + 1):
-                        nx = _wrap(x + dx, w)
-                        soil_energy[ny, nx] += energy_part
-                        organic[ny, nx] += organic_part
-                        oidx = ny * w + nx
-                        if (
-                            overflow_seen[ny, nx] == 0
-                            and overflow_count < overflow_idx.size
-                        ):
-                            overflow_seen[ny, nx] = 1
-                            overflow_idx[overflow_count] = oidx
-                            overflow_count += 1
+        if not remove:
+            i += 1
+            continue
 
-                cell_type[y, x] = empty_code
-                energy[y, x] = 0.0
-                capacity[y, x] = 0.0
-                organism_id[y, x] = 0
-                dist_seed[y, x] = -1
-                die_at[y, x] = 0
-                stem_degree[y, x] = 0
+        spill = energy[y, x]
+        side = radius * 2 + 1
+        area = side * side
+        energy_part = spill / area if spill > 0.0 else 0.0
+        organic_part = death_organic / area
+        for dy in range(-radius, radius + 1):
+            ny = _wrap(y + dy, h)
+            for dx in range(-radius, radius + 1):
+                nx = _wrap(x + dx, w)
+                soil_energy[ny, nx] += energy_part
+                organic[ny, nx] += organic_part
+                oidx = ny * w + nx
+                if (
+                    overflow_seen[ny, nx] == 0
+                    and overflow_count < overflow_idx.size
+                ):
+                    overflow_seen[ny, nx] = 1
+                    overflow_idx[overflow_count] = oidx
+                    overflow_count += 1
 
-                last = alive_idx[alive_count - 1]
-                alive_idx[i] = last
-                alive_pos[last] = i
-                alive_pos[idx] = -1
-                alive_count -= 1
-                died += 1
-                continue
+        cell_type[y, x] = empty_code
+        energy[y, x] = 0.0
+        capacity[y, x] = 0.0
+        organism_id[y, x] = 0
+        dist_seed[y, x] = -1
+        die_at[y, x] = 0
+        stem_degree[y, x] = 0
 
-        i += 1
+        # Убираем из списка стеблей (swap-remove).
+        last = stem_idx[stem_count - 1]
+        stem_idx[i] = last
+        stem_pos[last] = i
+        stem_pos[idx] = -1
+        stem_count -= 1
 
-    return died, alive_count, overflow_count
+        # И из общего списка живых клеток.
+        apos = alive_pos[idx]
+        if apos >= 0:
+            last_alive = alive_idx[alive_count - 1]
+            alive_idx[apos] = last_alive
+            alive_pos[last_alive] = apos
+            alive_pos[idx] = -1
+            alive_count -= 1
+
+        died += 1
+
+    return died, alive_count, overflow_count, stem_count
+
+
+
+@njit(cache=True)
+def mark_orphan_stems(
+    cell_type: np.ndarray,
+    organism_id: np.ndarray,
+    dist_seed: np.ndarray,
+    stem_idx: np.ndarray,
+    stem_count: int,
+    org_mark: np.ndarray,
+    stamp: int,
+    stem_code: int,
+) -> None:
+    """Пометить стебли организмов, у которых не осталось ни одного семени.
+
+    После гибели семян не обязательно пересобирать весь BFS только ради
+    prune: для организмов с живым семенем старые расстояния остаются
+    корректными (связность не меняется), а стеблям исчезнувших организмов
+    достаточно поставить `dist_seed = -1`, чтобы prune удалил их сразу.
+    """
+    h, w = cell_type.shape
+    for i in range(stem_count):
+        idx = stem_idx[i]
+        y = idx // w
+        x = idx - y * w
+        if cell_type[y, x] != stem_code:
+            continue
+        org = organism_id[y, x]
+        if org >= org_mark.size or org_mark[org] != stamp:
+            dist_seed[y, x] = -1
 
 
 @njit(cache=True)
@@ -470,6 +518,8 @@ def apply_deaths(
     alive_idx: np.ndarray,
     alive_pos: np.ndarray,
     alive_count: int,
+    worker_idx: np.ndarray,
+    worker_count: int,
     tick: int,
     overflow_idx: np.ndarray,
     overflow_seen: np.ndarray,
@@ -482,10 +532,12 @@ def apply_deaths(
     death_organic: float,
     radius: int,
     toxic_threshold: float,
-) -> tuple[int, int, int]:
+) -> tuple[int, int, int, int]:
     """Убить работников: голод, старость, токсичная почва и отрыв от стебля.
 
-    Обходит только живые клетки из `alive_idx` и сжимает список на месте.
+    Обходит только работников из `worker_idx` (не все живые клетки) и сжимает
+    список работников на месте. Из общего `alive_idx` умершие удаляются через
+    `alive_pos`; стебли и семена обрабатываются другими фазами.
     Энергия и органика умершей клетки распределяются по области
     (2*radius+1)^2.
 
@@ -498,79 +550,59 @@ def apply_deaths(
     """
     h, w = cell_type.shape
     died = 0
-    i = 0
-    while i < alive_count:
-        idx = alive_idx[i]
+    write = 0
+    for read in range(worker_count):
+        idx = worker_idx[read]
         y = idx // w
         x = idx - y * w
         code = cell_type[y, x]
 
-        if code == empty_code:
-            # Устаревшая запись: клетка уже исчезла.
-            last = alive_idx[alive_count - 1]
-            alive_idx[i] = last
-            alive_pos[last] = i
-            alive_pos[idx] = -1
-            alive_count -= 1
+        if code != green_code and code != orange_code and code != blue_code:
+            # Устаревшая запись: клетка уже не работник.
             continue
 
-        worker = (
-            code == green_code or code == orange_code or code == blue_code
-        )
         dead = False
-        if worker:
-            if soil_energy[y, x] >= toxic_threshold and code != blue_code:
-                dead = True
-            if organic[y, x] >= toxic_threshold and code != orange_code:
-                dead = True
-
-            if not dead:
-                org = organism_id[y, x]
-                has_stem = False
-
-                ny = _wrap(y - 1, h)
-                if (
-                    cell_type[ny, x] == stem_code
-                    and organism_id[ny, x] == org
-                ):
-                    has_stem = True
-
-                ny = _wrap(y + 1, h)
-                if (
-                    cell_type[ny, x] == stem_code
-                    and organism_id[ny, x] == org
-                ):
-                    has_stem = True
-
-                nx = _wrap(x - 1, w)
-                if (
-                    cell_type[y, nx] == stem_code
-                    and organism_id[y, nx] == org
-                ):
-                    has_stem = True
-
-                nx = _wrap(x + 1, w)
-                if (
-                    cell_type[y, nx] == stem_code
-                    and organism_id[y, nx] == org
-                ):
-                    has_stem = True
-
-                if not has_stem:
-                    dead = True
-
-            if (
-                not dead
-                and (code == orange_code or code == blue_code)
-                and produced[y, x] == 0
-                and energy[y, x] <= 0.0
-            ):
-                dead = True
-            if not dead and die_at[y, x] > 0 and tick >= die_at[y, x]:
-                dead = True
+        if soil_energy[y, x] >= toxic_threshold and code != blue_code:
+            dead = True
+        if organic[y, x] >= toxic_threshold and code != orange_code:
+            dead = True
 
         if not dead:
-            i += 1
+            org = organism_id[y, x]
+            has_stem = False
+
+            ny = _wrap(y - 1, h)
+            if cell_type[ny, x] == stem_code and organism_id[ny, x] == org:
+                has_stem = True
+
+            ny = _wrap(y + 1, h)
+            if cell_type[ny, x] == stem_code and organism_id[ny, x] == org:
+                has_stem = True
+
+            nx = _wrap(x - 1, w)
+            if cell_type[y, nx] == stem_code and organism_id[y, nx] == org:
+                has_stem = True
+
+            nx = _wrap(x + 1, w)
+            if cell_type[y, nx] == stem_code and organism_id[y, nx] == org:
+                has_stem = True
+
+            if not has_stem:
+                dead = True
+
+        if (
+            not dead
+            and (code == orange_code or code == blue_code)
+            and produced[y, x] == 0
+            and energy[y, x] <= 0.0
+        ):
+            dead = True
+        if not dead and die_at[y, x] > 0 and tick >= die_at[y, x]:
+            dead = True
+
+        if not dead:
+            worker_idx[write] = idx
+            write += 1
             continue
 
         spill = energy[y, x]
@@ -601,14 +633,17 @@ def apply_deaths(
         die_at[y, x] = 0
         produced[y, x] = 0
 
-        last = alive_idx[alive_count - 1]
-        alive_idx[i] = last
-        alive_pos[last] = i
-        alive_pos[idx] = -1
-        alive_count -= 1
+        apos = alive_pos[idx]
+        if apos >= 0:
+            last_alive = alive_idx[alive_count - 1]
+            alive_idx[apos] = last_alive
+            alive_pos[last_alive] = apos
+            alive_pos[idx] = -1
+            alive_count -= 1
+
         died += 1
 
-    return died, alive_count, overflow_count
+    return died, alive_count, write, overflow_count
 
 
 @njit(cache=True)

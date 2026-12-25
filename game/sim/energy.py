@@ -15,6 +15,7 @@ def build_bfs(
     queue: np.ndarray,
     seed_idx: np.ndarray,
     seed_count: int,
+    old_queue_count: int,
     stem_code: int,
     seed_code: int,
 ) -> int:
@@ -26,12 +27,30 @@ def build_bfs(
 
     dist_seed: 0 у семян, >0 у стеблей, -1 у всего остального.
     parent_dir: направление от клетки к родителю (0 вверх, 1 вниз, 2 влево, 3 вправо).
-    Возвращает число посещённых клеток (семена + стебли).
-    """
-    dist_seed.fill(-1)
-    parent_dir.fill(-1)
 
+    Перед новым обходом очищаются только клетки из прошлой очереди
+    (`old_queue_count`), а не всё поле: BFS и так посещает лишь семена и
+    связанные с ними стебли. Это убирает запись по 2 массивам на каждый
+    пересчёт. Возвращает число посещённых клеток (семена + стебли).
+    """
     h, w = cell_type.shape
+    for k in range(old_queue_count):
+        old = queue[k]
+        oy = old // w
+        ox = old - oy * w
+        dist_seed[oy, ox] = -1
+        parent_dir[oy, ox] = -1
+
+    # Новые семена могли появиться на клетках с устаревшими значениями
+    # (например, после ручной правки поля) — сбрасываем их явно.
+    for k in range(seed_count):
+        idx = seed_idx[k]
+        y = idx // w
+        x = idx - y * w
+        if cell_type[y, x] == seed_code:
+            dist_seed[y, x] = -1
+            parent_dir[y, x] = -1
+
     head = 0
     tail = 0
 

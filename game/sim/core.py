@@ -77,6 +77,11 @@ class Simulation:
         self.alive_count = 0
         self.alive_dirty = True
         self.lifetimes_ready = False
+        # Только стебли: prune обходит их, а не все живые клетки.
+        self.stem_idx = np.empty(field.cells, dtype=np.int32)
+        self.stem_pos = np.full(field.cells, -1, dtype=np.int32)
+        self.stem_count = 0
+        self.stems_dirty = True
         # Степени и очередь для каскадного удаления стеблей-тупиков.
         self.stem_degree = np.zeros(field.shape, dtype=np.int8)
         self.prune_queue = np.empty(field.cells, dtype=np.int32)
@@ -90,6 +95,9 @@ class Simulation:
         self.seed_idx = np.empty(16, dtype=np.int32)
         self.seed_idx_count = 0
         self.seed_slots: dict[int, int] = {}
+        # Быстрый поиск состояния семени по клетке (для O(1) удаления при
+        # смерти), чтобы не перебирать весь список семян.
+        self.seed_at: dict[int, SeedState] = {}
         self.seeds_dirty = True
         # Основание организма: место, где появилось его первое семя. От него
         # считается направление «наружу» при росте и ветвлении.
@@ -99,6 +107,11 @@ class Simulation:
 
         self._seed_phase = False
         self._org_counts: dict[int, list[int]] = {}
+        # Штамп живых организмов для быстрой пометки осиротевших стеблей.
+        self._org_mark = np.zeros(256, dtype=np.int32)
+        self._org_mark_stamp = 0
+        # Организмы, потерявшие семя в текущем тике (для быстрого prune).
+        self._dead_seed_orgs: set[int] = set()
         self.last_seed_action = config.SEED_ACTION_NONE
         self.refresh_seeds()
         self.queue_all_overflow()
@@ -112,6 +125,7 @@ class Simulation:
             or self.produced.shape != self.field.shape
         ):
             self.queue = np.empty(self.field.cells, dtype=np.int32)
+            self.bfs_count = 0
             self.parent_dir = np.full(self.field.shape, -1, dtype=np.int8)
             self.produced = np.zeros(self.field.shape, dtype=np.uint8)
             self.worker_idx = np.empty(self.field.cells, dtype=np.int32)
@@ -124,6 +138,10 @@ class Simulation:
             self.alive_count = 0
             self.alive_dirty = True
             self.lifetimes_ready = False
+            self.stem_idx = np.empty(self.field.cells, dtype=np.int32)
+            self.stem_pos = np.full(self.field.shape, -1, dtype=np.int32)
+            self.stem_count = 0
+            self.stems_dirty = True
             self.stem_degree = np.zeros(self.field.shape, dtype=np.int8)
             self.prune_queue = np.empty(self.field.cells, dtype=np.int32)
             self.overflow_idx = np.empty(self.field.cells, dtype=np.int32)
@@ -169,6 +187,50 @@ class Simulation:
         self.alive_pos[index] = -1
         self.alive_count -= 1
 
+    def rebuild_stems(self) -> int:
+        """Собрать индексы всех стеблей и позиции для O(1) удаления."""
+        indices = np.flatnonzero(
+            (self.field.cell_type == config.STEM).ravel()
+        )
+        self.stem_count = int(indices.size)
+        self.stem_idx[: self.stem_count] = indices
+        self.stem_pos.fill(-1)
+        if self.stem_count:
+            self.stem_pos[indices] = np.arange(
+                self.stem_count, dtype=np.int32
+            )
+        self.stems_dirty = False
+        return self.stem_count
+
+    def _ensure_stems(self) -> None:
+        if self.stems_dirty or self.stem_idx.size != self.field.cells:
+            self.rebuild_stems()
+
+    def _stem_append(self, index: int) -> None:
+        if self.stems_dirty:
+            # Список и так пересоберётся из поля при следующем prune.
+            return
+        if self.stem_pos[index] >= 0:
+            return
+        if self.stem_count >= self.stem_idx.size:
+            self.stems_dirty = True
+            return
+        self.stem_idx[self.stem_count] = index
+        self.stem_pos[index] = self.stem_count
+        self.stem_count += 1
+
+    def _stem_remove(self, index: int) -> None:
+        if self.stems_dirty:
+            return
+        pos = int(self.stem_pos[index])
+        if pos < 0:
+            return
+        last = int(self.stem_idx[self.stem_count - 1])
+        self.stem_idx[pos] = last
+        self.stem_pos[last] = pos
+        self.stem_pos[index] = -1
+        self.stem_count -= 1
+
     def initialize_lifetimes(self) -> None:
         """Назначить сроки клеткам без `die_at` (демо, старый чекпоинт)."""
         if self.lifetimes_ready:
@@ -205,18 +267,28 @@ class Simulation:
 
     def _remove_seed_at(self, y: int, x: int) -> bool:
         w = self.field.width
-        for i, state in enumerate(self.seeds):
-            if state.y == y and state.x == x:
-                last = self.seeds[-1]
-                self.seeds[i] = last
-                self.seeds.pop()
-                self.seed_slots.pop(state.uid, None)
-                if i < len(self.seeds):
-                    self.seed_slots[last.uid] = i
-                    self.seed_idx[i] = last.y * w + last.x
-                self.seed_idx_count = len(self.seeds)
-                return True
-        return False
+        index = y * w + x
+        state = self.seed_at.pop(index, None)
+        if state is None:
+            # Запасной путь для вручную собранного списка семян.
+            for candidate in self.seeds:
+                if candidate.y == y and candidate.x == x:
+                    state = candidate
+                    break
+            if state is None:
+                return False
+        slot = self.seed_slots.pop(state.uid, None)
+        if slot is None:
+            self._rebuild_seed_index()
+            return True
+        last = self.seeds[-1]
+        self.seeds[slot] = last
+        self.seeds.pop()
+        if slot < len(self.seeds):
+            self.seed_slots[last.uid] = slot
+            self.seed_idx[slot] = last.y * w + last.x
+        self.seed_idx_count = len(self.seeds)
+        return True
 
     def _queue_overflow(self, y: int, x: int) -> None:
         """Поставить ячейку в очередь на проверку избытка ресурса."""
@@ -247,18 +319,29 @@ class Simulation:
 
         self._ensure_alive()
         spill = float(f.energy[y, x])
-        side = config.RESOURCE_RADIUS * 2 + 1
+        radius = config.RESOURCE_RADIUS
+        side = radius * 2 + 1
         area = side * side
         energy_part = spill / area if spill > 0.0 else 0.0
         organic_part = config.DEATH_ORGANIC / area
-        for dy in range(-config.RESOURCE_RADIUS, config.RESOURCE_RADIUS + 1):
+        overflow_seen = self.overflow_seen
+        overflow_idx = self.overflow_idx
+        overflow_count = self.overflow_count
+        capacity = overflow_idx.size
+        width = f.width
+        for dy in range(-radius, radius + 1):
             ny = (y + dy) % f.height
-            for dx in range(-config.RESOURCE_RADIUS, config.RESOURCE_RADIUS + 1):
-                nx = (x + dx) % f.width
+            for dx in range(-radius, radius + 1):
+                nx = (x + dx) % width
                 f.soil_energy[ny, nx] += energy_part
                 f.organic[ny, nx] += organic_part
-                self._queue_overflow(ny, nx)
+                if overflow_seen[ny, nx] == 0 and overflow_count < capacity:
+                    overflow_seen[ny, nx] = 1
+                    overflow_idx[overflow_count] = ny * width + nx
+                    overflow_count += 1
+        self.overflow_count = overflow_count
 
+        org_id = int(f.organism_id[y, x])
         f.cell_type[y, x] = config.EMPTY
         f.energy[y, x] = 0.0
         f.capacity[y, x] = 0.0
@@ -266,8 +349,11 @@ class Simulation:
         f.dist_seed[y, x] = -1
         f.die_at[y, x] = 0
         self._alive_remove(y * f.width + x)
+        if code == config.STEM:
+            self._stem_remove(y * f.width + x)
 
         if code == config.SEED:
+            self._dead_seed_orgs.add(org_id)
             self._remove_seed_at(y, x)
         elif code in (config.GREEN, config.ORANGE, config.BLUE):
             self.prune_workers()
@@ -276,38 +362,74 @@ class Simulation:
         f.touch()
         return code
 
+    def _mark_orphan_stems(self) -> int:
+        """Пометить стебли организмов без семян (после гибели семян)."""
+        self._ensure_stems()
+        needed = self.next_org_id + 1
+        if needed > self._org_mark.size:
+            size = self._org_mark.size
+            while size < needed:
+                size *= 2
+            grown = np.zeros(size, dtype=np.int32)
+            grown[: self._org_mark.size] = self._org_mark
+            self._org_mark = grown
+        self._org_mark_stamp += 1
+        stamp = self._org_mark_stamp
+        mark = self._org_mark
+        for state in self.seeds:
+            if self._seed_valid(state):
+                mark[state.org_id] = stamp
+        rules.mark_orphan_stems(
+            self.field.cell_type,
+            self.field.organism_id,
+            self.field.dist_seed,
+            self.stem_idx,
+            self.stem_count,
+            mark,
+            stamp,
+            config.STEM,
+        )
+        return self.stem_count
+
     def prune_stems(self) -> int:
         """Удалить стебли, которые не ведут к семени/работнику.
 
         Вызывать только при актуальном BFS: ядро использует `dist_seed`.
         """
         f = self.field
-        pruned, self.alive_count, self.overflow_count = (
-            rules.prune_dead_stems(
-                f.cell_type,
-                f.energy,
-                f.organic,
-                f.soil_energy,
-                f.capacity,
-                f.organism_id,
-                f.dist_seed,
-                f.die_at,
-                self.alive_idx,
-                self.alive_pos,
-                self.alive_count,
-                self.stem_degree,
-                self.prune_queue,
-                self.tick_count,
-                config.STEM_PRUNE_GRACE,
-                self.overflow_idx,
-                self.overflow_seen,
-                self.overflow_count,
-                config.STEM,
-                config.EMPTY,
-                config.DEATH_ORGANIC,
-                config.RESOURCE_RADIUS,
-                config.RESOURCE_TOXIC_THRESHOLD,
-            )
+        self._ensure_stems()
+        (
+            pruned,
+            self.alive_count,
+            self.overflow_count,
+            self.stem_count,
+        ) = rules.prune_dead_stems(
+            f.cell_type,
+            f.energy,
+            f.organic,
+            f.soil_energy,
+            f.capacity,
+            f.organism_id,
+            f.dist_seed,
+            f.die_at,
+            self.alive_idx,
+            self.alive_pos,
+            self.alive_count,
+            self.stem_idx,
+            self.stem_pos,
+            self.stem_count,
+            self.stem_degree,
+            self.prune_queue,
+            self.tick_count,
+            config.STEM_PRUNE_GRACE,
+            self.overflow_idx,
+            self.overflow_seen,
+            self.overflow_count,
+            config.STEM,
+            config.EMPTY,
+            config.DEATH_ORGANIC,
+            config.RESOURCE_RADIUS,
+            config.RESOURCE_TOXIC_THRESHOLD,
         )
         if pruned:
             self.dirty = True
@@ -315,12 +437,10 @@ class Simulation:
         return pruned
 
     def _seed_valid(self, state: SeedState) -> bool:
-        f = self.field
-        return (
-            0 <= state.y < f.height
-            and 0 <= state.x < f.width
-            and f.cell_type[state.y, state.x] == config.SEED
-        )
+        # Координаты семени всегда лежат в поле: ходы идут через зацикливание,
+        # а состояния создаются только по клеткам поля. Горячий путь не тратит
+        # время на повторную проверку границ.
+        return self.field.cell_type[state.y, state.x] == config.SEED
 
     def _new_seed_uid(self) -> int:
         uid = self._next_seed_uid
@@ -347,9 +467,12 @@ class Simulation:
             self.seed_idx = np.empty(max(16, count), dtype=np.int32)
         w = self.field.width
         self.seed_slots = {}
+        self.seed_at = {}
         for i, state in enumerate(self.seeds):
-            self.seed_idx[i] = state.y * w + state.x
+            index = state.y * w + state.x
+            self.seed_idx[i] = index
             self.seed_slots[state.uid] = i
+            self.seed_at[index] = state
         self.seed_idx_count = count
 
     def _update_seed_position(self, state: SeedState) -> None:
@@ -358,7 +481,11 @@ class Simulation:
         if slot is None:
             self._rebuild_seed_index()
             return
-        self.seed_idx[slot] = state.y * self.field.width + state.x
+        old_index = int(self.seed_idx[slot])
+        new_index = state.y * self.field.width + state.x
+        self.seed_at.pop(old_index, None)
+        self.seed_at[new_index] = state
+        self.seed_idx[slot] = new_index
 
     def _append_seed_state(self, state: SeedState) -> None:
         """Добавить семя и его слот без пересборки всего индекса."""
@@ -370,7 +497,9 @@ class Simulation:
             self.seed_idx[: old.size] = old
         self.seeds.append(state)
         self.seed_slots[state.uid] = slot
-        self.seed_idx[slot] = state.y * self.field.width + state.x
+        index = state.y * self.field.width + state.x
+        self.seed_idx[slot] = index
+        self.seed_at[index] = state
         self.seed_idx_count = slot + 1
 
     def refresh_seeds(self) -> None:
@@ -418,6 +547,11 @@ class Simulation:
     def on_field_changed(self) -> None:
         """Вызывать после resize/load/ручного изменения топологии."""
         self._ensure_scratch()
+        # После загрузки/ручной сборки поля старые отметки BFS могут быть
+        # неактуальны — очищаем их полностью один раз.
+        self.field.dist_seed.fill(-1)
+        self.parent_dir.fill(-1)
+        self.bfs_count = 0
         self.seeds_dirty = True
         # После загрузки/ручной сборки основания организмов неизвестны —
         # берём позиции первых найденных семян.
@@ -425,6 +559,7 @@ class Simulation:
         self.refresh_seeds()
         self.workers_dirty = True
         self.alive_dirty = True
+        self.stems_dirty = True
         self.lifetimes_ready = False
         self.queue_all_overflow()
 
@@ -455,6 +590,7 @@ class Simulation:
             self.queue,
             self.seed_idx,
             self.seed_idx_count,
+            self.bfs_count,
             config.STEM,
             config.SEED,
         )
@@ -510,15 +646,23 @@ class Simulation:
                 orgs = self.field.organism_id.ravel()[stems]
                 order = np.argsort(orgs, kind="stable")
                 stems = stems[order]
-                orgs = orgs[order]
+                sorted_orgs = orgs[order]
                 self.org_stem_idx[: stems.size] = stems
-                unique, amounts = np.unique(orgs, return_counts=True)
-                cursor = 0
-                for org, amount in zip(unique.tolist(), amounts.tolist()):
-                    end = cursor + int(amount)
-                    self.org_stem_ranges[int(org)] = (cursor, end)
-                    counts.setdefault(int(org), [0, 0, 0])[1] += int(amount)
-                    cursor = end
+                # Организации уже отсортированы — границы групп ищем разницей
+                # соседей, без повторной сортировки в np.unique.
+                changes = np.flatnonzero(sorted_orgs[1:] != sorted_orgs[:-1]) + 1
+                starts = np.empty(changes.size + 1, dtype=np.int64)
+                ends = np.empty(changes.size + 1, dtype=np.int64)
+                starts[0] = 0
+                starts[1:] = changes
+                ends[:-1] = changes
+                ends[-1] = stems.size
+                group_orgs = sorted_orgs[starts]
+                for org, start, end in zip(
+                    group_orgs.tolist(), starts.tolist(), ends.tolist()
+                ):
+                    self.org_stem_ranges[int(org)] = (start, end)
+                    counts.setdefault(int(org), [0, 0, 0])[1] += end - start
 
         if self.worker_count > 0:
             idx = self.worker_idx[: self.worker_count]
@@ -538,7 +682,11 @@ class Simulation:
         self._org_counts = counts
 
     def _org_stat(self, org_id: int) -> list[int]:
-        return self._org_counts.setdefault(org_id, [0, 0, 0])
+        counts = self._org_counts.get(org_id)
+        if counts is None:
+            counts = [0, 0, 0]
+            self._org_counts[org_id] = counts
+        return counts
 
     # ------------------------------------------------------------ действия семени
 
@@ -550,20 +698,38 @@ class Simulation:
         максимальному и постепенно вытесняются.
         """
         genome = state.genome
-        weighted = (
-            (config.GREEN, genome.green_weight),
-            (config.ORANGE, genome.orange_weight),
-            (config.BLUE, genome.blue_weight),
-        )
-        best = max(weight for _, weight in weighted)
+        green = genome.green_weight
+        orange = genome.orange_weight
+        blue = genome.blue_weight
+        best = green
+        if orange > best:
+            best = orange
+        if blue > best:
+            best = blue
         if best <= 0.0:
-            candidates = [config.GREEN, config.ORANGE, config.BLUE]
-        else:
-            candidates = [
-                code for code, weight in weighted if weight >= best - 1e-9
-            ]
+            candidates = (config.GREEN, config.ORANGE, config.BLUE)
+            shift = self.tick_count + workers + state.uid
+            return candidates[shift % 3]
+        limit = best - 1e-9
+        green_best = green >= limit
+        orange_best = orange >= limit
+        blue_best = blue >= limit
+        # Обычный случай — один явный лидер; не строим список ради него.
+        if green_best and not orange_best and not blue_best:
+            return config.GREEN
+        if orange_best and not green_best and not blue_best:
+            return config.ORANGE
+        if blue_best and not green_best and not orange_best:
+            return config.BLUE
+        candidates_list = []
+        if green_best:
+            candidates_list.append(config.GREEN)
+        if orange_best:
+            candidates_list.append(config.ORANGE)
+        if blue_best:
+            candidates_list.append(config.BLUE)
         shift = self.tick_count + workers + state.uid
-        return candidates[shift % len(candidates)]
+        return candidates_list[shift % len(candidates_list)]
 
     def _ensure_bfs_for_action(self) -> None:
         if self.dirty and not self._seed_phase:
@@ -587,9 +753,8 @@ class Simulation:
         return self._seed_create_worker(state, code)
 
     def _seed_create_worker(self, state: SeedState, code: int) -> bool:
-        if not self._seed_valid(state):
-            return False
-
+        # Вызывается только для живого семени (из _seed_action или
+        # seed_create_auto), поэтому повторно клетку не проверяем.
         f = self.field
         if float(f.energy[state.y, state.x]) < config.WORKER_CREATE_COST:
             return False
@@ -642,30 +807,37 @@ class Simulation:
         return True
 
     def _apply_seed_move(
-        self, state: SeedState, ny: int, nx: int, direction: int | None = None
+        self,
+        state: SeedState,
+        ny: int,
+        nx: int,
+        direction: int | None = None,
+        checked: bool = False,
     ) -> bool:
         """Переместить семя в пустого соседа, оставив на старом месте стебель.
 
         Ход оплачивает появившийся стебель (SEED_MOVE_COST). `direction`
         обновляет направление семени, чтобы оно продолжало двигаться прямо.
+        `checked=True` — вызывающий уже проверил живость семени, энергии на ход
+        и пустоту целевой клетки (так делает автоход).
         """
-        if not self._seed_valid(state):
-            return False
-
         f = self.field
-        if f.cell_type[ny, nx] != config.EMPTY:
-            return False
-
-        current = float(f.energy[state.y, state.x])
-        if current < config.SEED_MOVE_COST:
-            return False
+        if not checked:
+            if not self._seed_valid(state):
+                return False
+            if f.cell_type[ny, nx] != config.EMPTY:
+                return False
+            if float(f.energy[state.y, state.x]) < config.SEED_MOVE_COST:
+                return False
 
         sy, sx = state.y, state.x
+        current = float(f.energy[sy, sx])
         f.cell_type[sy, sx] = config.STEM
         f.energy[sy, sx] = 0.0
         f.capacity[sy, sx] = config.STEM_CAPACITY
         f.dist_seed[sy, sx] = -1
         f.die_at[sy, sx] = 0
+        self._stem_append(sy * f.width + sx)
 
         f.cell_type[ny, nx] = config.SEED
         f.energy[ny, nx] = current - config.SEED_MOVE_COST
@@ -762,7 +934,9 @@ class Simulation:
         )
         if not found:
             return False
-        return self._apply_seed_move(state, ny, nx, direction)
+        return self._apply_seed_move(
+            state, ny, nx, direction, checked=True
+        )
 
     def _seed_duplicate(self, state: SeedState) -> bool:
         """Создать ещё одно семя в том же организме (с мутацией генома)."""
@@ -1031,13 +1205,15 @@ class Simulation:
         ):
             prefer_move = True
 
-        worker_code = self._worker_code_for_seed(state, workers)
         if prefer_move:
             if self._seed_move_auto(state):
                 return config.SEED_ACTION_MOVE
+            # Тип работника нужен только когда семя действительно строит.
+            worker_code = self._worker_code_for_seed(state, workers)
             if self._seed_create_worker(state, worker_code):
                 return worker_code
         else:
+            worker_code = self._worker_code_for_seed(state, workers)
             if self._seed_create_worker(state, worker_code):
                 return worker_code
             if self._seed_move_auto(state):
@@ -1096,13 +1272,19 @@ class Simulation:
 
     def _mutate_seeds(self) -> None:
         """Небольшая мутация одного гена у каждого семени раз в тик."""
-        for state in list(self.seeds):
-            if state.last_mutation_tick == self.tick_count:
+        states = list(self.seeds)
+        if not states:
+            return
+        # Один векторизованный вызов RNG дешевле сотен одиночных вызовов из
+        # Python; распределение и правило остаются прежними.
+        rolls = self.rng.random(len(states))
+        tick = self.tick_count
+        chance = config.TICK_MUTATION_CHANCE
+        for state, roll in zip(states, rolls):
+            if state.last_mutation_tick == tick:
                 continue
-            state.last_mutation_tick = self.tick_count
-            if not self._seed_valid(state):
-                continue
-            if self.rng.random() < config.TICK_MUTATION_CHANCE:
+            state.last_mutation_tick = tick
+            if roll < chance and self._seed_valid(state):
                 state.genome.mutate_one(self.rng)
 
     def seed_step(self) -> int:
@@ -1148,6 +1330,7 @@ class Simulation:
 
     def tick(self) -> int:
         f = self.field
+        self._dead_seed_orgs.clear()
         self._ensure_scratch()
         self._sync_seeds()
         self.initialize_lifetimes()
@@ -1212,50 +1395,69 @@ class Simulation:
         # в этом же тике.
         self.prune_stems()
 
-        died, self.alive_count, self.overflow_count = rules.apply_deaths(
-            f.cell_type,
-            f.energy,
-            f.organic,
-            f.soil_energy,
-            f.capacity,
-            f.organism_id,
-            f.dist_seed,
-            f.die_at,
-            self.produced,
-            self.alive_idx,
-            self.alive_pos,
-            self.alive_count,
-            self.tick_count,
-            self.overflow_idx,
-            self.overflow_seen,
-            self.overflow_count,
-            config.GREEN,
-            config.ORANGE,
-            config.BLUE,
-            config.STEM,
-            config.EMPTY,
-            config.DEATH_ORGANIC,
-            config.RESOURCE_RADIUS,
-            config.RESOURCE_TOXIC_THRESHOLD,
+        died, self.alive_count, self.worker_count, self.overflow_count = (
+            rules.apply_deaths(
+                f.cell_type,
+                f.energy,
+                f.organic,
+                f.soil_energy,
+                f.capacity,
+                f.organism_id,
+                f.dist_seed,
+                f.die_at,
+                self.produced,
+                self.alive_idx,
+                self.alive_pos,
+                self.alive_count,
+                self.worker_idx,
+                self.worker_count,
+                self.tick_count,
+                self.overflow_idx,
+                self.overflow_seen,
+                self.overflow_count,
+                config.GREEN,
+                config.ORANGE,
+                config.BLUE,
+                config.STEM,
+                config.EMPTY,
+                config.DEATH_ORGANIC,
+                config.RESOURCE_RADIUS,
+                config.RESOURCE_TOXIC_THRESHOLD,
+            )
         )
         if died:
             self.dirty = True
-            # Чистим список сразу: иначе семя может занять место умершего
-            # работника и добавить уже существующий индекс повторно.
-            self.prune_workers()
 
-        # Семена в токсичной почве гибнут до своих действий.
-        if self.apply_toxic_seed_deaths():
-            self.rebuild_bfs()
-            self.prune_stems()
-
+        # Семена в токсичной почве гибнут до своих действий. Поддержание
+        # жизни тоже может убрать несколько семян; BFS и prune после них
+        # пересобираем один раз, а не после каждой группы смертей.
+        seeds_died = self.apply_toxic_seed_deaths() > 0
         if self.seed_actions_enabled:
-            # Поддержание жизни семян может убрать источники BFS.
-            upkeep_died = self.apply_seed_upkeep()
-            if upkeep_died:
-                # Организм остался без семени — сразу убираем его стебли.
+            if self.apply_seed_upkeep():
+                seeds_died = True
+        if seeds_died:
+            live_orgs = {
+                state.org_id
+                for state in self.seeds
+                if self._seed_valid(state)
+            }
+            partial_loss = any(
+                org in live_orgs for org in self._dead_seed_orgs
+            )
+            self._dead_seed_orgs.clear()
+            if partial_loss:
+                # У организма остались другие семена, но погибшее могло быть
+                # узлом, через который стебли соединялись с остальными, —
+                # пересобираем BFS, чтобы prune увидел оторванные ветви.
                 self.rebuild_bfs()
                 self.prune_stems()
+            else:
+                # Все погибшие семена были последними в своих организмах:
+                # полный BFS до prune не нужен, помечаем только их стебли.
+                self._mark_orphan_stems()
+                self.prune_stems()
+
+        if self.seed_actions_enabled:
             self.seed_step_all()
 
         # Избыток органики/энергии разливаем из очереди по соседям.

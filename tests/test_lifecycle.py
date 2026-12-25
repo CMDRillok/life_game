@@ -288,6 +288,29 @@ class LifetimeTests(unittest.TestCase):
         self.assertEqual(int(field.cell_type[0, 2]), config.STEM)
         self.assertEqual(int(field.die_at[0, 2]), 0)
 
+    def test_branch_disconnected_by_partial_seed_death_is_pruned(self) -> None:
+        field = make_field(15, 15)
+        # Два семени одного организма. Ветвь слева держится только на первом
+        # семени: после его гибели она оторвана от второго и должна исчезнуть
+        # в том же тике, а не ждать следующего prune.
+        put_seed(field, 5, 5, energy=0.5, org=1)
+        put_stem(field, 4, 5, org=1)
+        put_stem(field, 6, 5, org=1)
+        put_seed(field, 7, 5, energy=80.0, org=1)
+
+        sim = Simulation(field)
+        for state in sim.seeds:
+            state.genome.shoot_threshold = 1_000_000.0
+            state.genome.duplicate_threshold = 1_000_000.0
+            state.genome.stems_per_worker = 0.0
+            state.genome.stem_slack = 0.0
+            state.genome.move_bias = 0.0
+        sim.tick()
+
+        self.assertEqual(int(field.cell_type[5, 4]), config.EMPTY)
+        self.assertEqual(int(field.cell_type[5, 6]), config.STEM)
+        self.assertEqual(len(sim.seeds), 1)
+
     def test_stems_of_seedless_organism_are_removed(self) -> None:
         field = make_field()
         put_stem(field, 4, 4)

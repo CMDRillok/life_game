@@ -243,8 +243,10 @@ class SeedMoveTests(unittest.TestCase):
         self.assertEqual(action, config.GREEN)
         self.assertEqual((sim.seed_x, sim.seed_y), (5, 5))
         self.assertEqual(int(field.cell_type[5, 5]), config.SEED)
-        # Наружная сторона верхнего стебля (x=5, y=4) — дальше от семени.
-        self.assertEqual(int(field.cell_type[3, 5]), config.GREEN)
+        # Наружная сторона нижнего стебля (x=5, y=6) — дальше от семени.
+        # Перебор теперь начинается с дальних от семени стеблей, поэтому при
+        # равной оценке выбирается первый внешний край.
+        self.assertEqual(int(field.cell_type[7, 5]), config.GREEN)
 
     def test_move_requires_energy_for_left_stem(self) -> None:
         field = make_field(7, 7)
