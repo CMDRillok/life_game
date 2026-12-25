@@ -38,6 +38,10 @@ class SeedState:
     travel_dy: int = 0
     travel_steps: int = 0
     travel_limit: int = 0
+    # Направление обычного хода (0 вверх, 1 вниз, 2 влево, 3 вправо)
+    # и число клеток, пройденных подряд в этом направлении.
+    move_dir: int = -1
+    straight_steps: int = 0
 
 
 class Simulation:
@@ -581,6 +585,9 @@ class Simulation:
             self.org_stem_idx,
             start,
             end,
+            config.GREEN,
+            config.ORANGE,
+            config.BLUE,
             config.STEM,
             config.EMPTY,
             self.tick_count & 3,
@@ -608,10 +615,13 @@ class Simulation:
         f.touch()
         return True
 
-    def _apply_seed_move(self, state: SeedState, ny: int, nx: int) -> bool:
+    def _apply_seed_move(
+        self, state: SeedState, ny: int, nx: int, direction: int | None = None
+    ) -> bool:
         """Переместить семя в пустого соседа, оставив на старом месте стебель.
 
-        Ход оплачивает появившийся стебель (SEED_MOVE_COST).
+        Ход оплачивает появившийся стебель (SEED_MOVE_COST). `direction`
+        обновляет направление семени, чтобы оно продолжало двигаться прямо.
         """
         if not self._seed_valid(state):
             return False
@@ -640,6 +650,12 @@ class Simulation:
         self._alive_append(ny * f.width + nx)
 
         state.y, state.x = ny, nx
+        if direction is not None:
+            if direction == state.move_dir:
+                state.straight_steps += 1
+            else:
+                state.move_dir = direction
+                state.straight_steps = 1
         self._update_seed_position(state)
         self._org_stat(state.org_id)[1] += 1
         self.dirty = True
@@ -655,25 +671,69 @@ class Simulation:
             return False
         state = self.seeds[0]
         f = self.field
+        if dx == 1:
+            direction = 3
+        elif dx == -1:
+            direction = 2
+        elif dy == 1:
+            direction = 1
+        else:
+            direction = 0
         ny = (state.y + dy) % f.height
         nx = (state.x + dx) % f.width
-        return self._apply_seed_move(state, ny, nx)
+        return self._apply_seed_move(state, ny, nx, direction)
+
+    @staticmethod
+    def _move_order(
+        heading: int, turn: bool, swap_sides: bool = False
+    ) -> tuple[int, int, int, int]:
+        """Порядок проверки направлений: прямо, вбок, разворот."""
+        if heading < 2:
+            side_a, side_b = 2, 3
+        else:
+            side_a, side_b = 0, 1
+        if swap_sides:
+            side_a, side_b = side_b, side_a
+        back = heading ^ 1
+        if turn:
+            return side_a, heading, side_b, back
+        return heading, side_a, side_b, back
 
     def _seed_move_auto(self, state: SeedState) -> bool:
-        """Сдвинуть семя в первого пустого 4-соседа, оставив стебель."""
+        """Сдвинуть семя по 4 направлениям, оставив на прежнем месте стебель.
+
+        Семя старается сохранять направление и поворачивает вбок только при
+        препятствии или изредка после прямого отрезка. Так стебли не
+        складываются в диагональные зигзаги.
+        """
         f = self.field
         if float(f.energy[state.y, state.x]) < config.SEED_MOVE_COST:
             return False
-        found, ny, nx = seed_kernels.find_move_target(
+
+        heading = state.move_dir
+        if heading < 0:
+            # Стартовое направление различается у семян, но для первого
+            # семени (uid=0) это «вверх» — предсказуемо для тестов.
+            heading = state.uid & 3
+        make_turn = (
+            state.move_dir >= 0
+            and state.straight_steps >= config.SEED_MIN_STRAIGHT
+            and self.rng.random() < config.SEED_TURN_CHANCE
+        )
+        order = self._move_order(heading, make_turn, bool(self.tick_count & 1))
+        found, ny, nx, direction = seed_kernels.find_move_target(
             f.cell_type,
             state.y,
             state.x,
             config.EMPTY,
-            self.tick_count & 3,
+            order[0],
+            order[1],
+            order[2],
+            order[3],
         )
         if not found:
             return False
-        return self._apply_seed_move(state, ny, nx)
+        return self._apply_seed_move(state, ny, nx, direction)
 
     def _seed_duplicate(self, state: SeedState) -> bool:
         """Создать ещё одно семя в том же организме (с мутацией генома)."""
@@ -703,12 +763,16 @@ class Simulation:
         )
         if not found:
             # Запасной вариант: рядом с родительским семенем.
-            found, ty, tx = seed_kernels.find_move_target(
+            offset = self.tick_count & 3
+            found, ty, tx, _ = seed_kernels.find_move_target(
                 f.cell_type,
                 state.y,
                 state.x,
                 config.EMPTY,
-                self.tick_count & 3,
+                offset,
+                (offset + 1) & 3,
+                (offset + 2) & 3,
+                (offset + 3) & 3,
             )
         if not found:
             return False

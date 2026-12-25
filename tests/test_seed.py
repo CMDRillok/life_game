@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -92,23 +93,20 @@ class SeedCreateTests(unittest.TestCase):
             int(sim.worker_idx[0]), 6 * field.width + 4
         )
 
-    def test_worker_creation_allows_diagonal_neighbor(self) -> None:
+    def test_worker_creation_blocked_by_worker_neighbor(self) -> None:
         field = make_field(11, 11)
         put_seed(field, 5, 5, energy=80.0)
         put_stem(field, 5, 6)
         put_worker(field, 5, 7, config.GREEN)
 
         sim = Simulation(field)
-        # Запрета 8-соседства больше нет: работник появляется вплотную.
-        self.assertTrue(sim.seed_create_auto(config.GREEN))
-        self.assertAlmostEqual(
-            float(field.energy[5, 5]),
-            80.0 - config.WORKER_CREATE_COST,
-            places=5,
-        )
-        self.assertEqual(int((field.cell_type == config.GREEN).sum()), 2)
+        # Оба свободных соседа стебля диагональны работнику: ставить
+        # нового работника вплотную нельзя.
+        self.assertFalse(sim.seed_create_auto(config.GREEN))
+        self.assertAlmostEqual(float(field.energy[5, 5]), 80.0, places=5)
+        self.assertEqual(int((field.cell_type == config.GREEN).sum()), 1)
         sim.rebuild_workers()
-        self.assertEqual(sim.worker_count, 2)
+        self.assertEqual(sim.worker_count, 1)
 
     def test_create_fails_without_energy(self) -> None:
         field = make_field(9, 9)
@@ -237,6 +235,55 @@ class SeedMoveTests(unittest.TestCase):
         self.assertEqual(filled_after_two, filled_after_one + 1)
         self.assertEqual(sim.last_seed_action, config.SEED_ACTION_MOVE)
 
+    def _growing_seed_sim(self) -> tuple[Field, Simulation]:
+        field = make_field(31, 31)
+        put_seed(field, 15, 15, energy=500.0)
+        sim = Simulation(field)
+        genome = sim.seeds[0].genome
+        genome.shoot_threshold = 10_000.0
+        genome.duplicate_threshold = 10_000.0
+        genome.stems_per_worker = 10_000.0
+        genome.stem_slack = 10_000.0
+        genome.move_bias = 0.0
+        return field, sim
+
+    def test_seed_keeps_straight_heading(self) -> None:
+        field, sim = self._growing_seed_sim()
+        with mock.patch.object(config, "SEED_TURN_CHANCE", 0.0):
+            for _ in range(5):
+                self.assertEqual(sim.seed_step(), config.SEED_ACTION_MOVE)
+
+        # Первое семя (uid=0) стартует вверх и продолжает идти прямо.
+        self.assertEqual((sim.seed_y, sim.seed_x), (10, 15))
+        ys, xs = np.nonzero(field.cell_type == config.STEM)
+        self.assertEqual(set(xs.tolist()), {15})
+        self.assertEqual(len(ys), 5)
+
+    def test_seed_turns_only_after_min_straight_run(self) -> None:
+        field, sim = self._growing_seed_sim()
+        with mock.patch.object(config, "SEED_MIN_STRAIGHT", 3), mock.patch.object(
+            config, "SEED_TURN_CHANCE", 1.0
+        ):
+            for _ in range(3):
+                self.assertEqual(sim.seed_step(), config.SEED_ACTION_MOVE)
+            self.assertEqual((sim.seed_y, sim.seed_x), (12, 15))
+
+            self.assertEqual(sim.seed_step(), config.SEED_ACTION_MOVE)
+
+        # После трёх клеток по прямой можно повернуть вбок, но не назад.
+        self.assertEqual(sim.seed_y, 12)
+        self.assertIn(sim.seed_x, (14, 16))
+
+    def test_seed_turns_when_straight_ahead_is_blocked(self) -> None:
+        field, sim = self._growing_seed_sim()
+        sim.seeds[0].move_dir = 0
+        sim.seeds[0].straight_steps = 1
+        put_stem(field, 15, 14)
+
+        self.assertEqual(sim.seed_step(), config.SEED_ACTION_MOVE)
+        self.assertEqual(sim.seed_y, 15)
+        self.assertIn(sim.seed_x, (14, 16))
+
 
 class GrowthTests(unittest.TestCase):
     def test_growth_keeps_worker_list_consistent(self) -> None:
@@ -245,6 +292,10 @@ class GrowthTests(unittest.TestCase):
 
         seed_demo(field)
         sim = Simulation(field, rng_seed=123)
+        # Демо-семя стартует с 80 энергии; для проверки роста на 40 тиков
+        # даём запас, чтобы исход зависел от правил роста, а не от голода.
+        for state in sim.seeds:
+            field.energy[state.y, state.x] = 400.0
         stems_before = int((field.cell_type == config.STEM).sum())
 
         for _ in range(40):
@@ -281,6 +332,16 @@ class GrowthTests(unittest.TestCase):
                     adjacent = True
                     break
             self.assertTrue(adjacent)
+
+        # Работники не стоят вплотную друг к другу, включая диагонали.
+        worker_set = {(int(y), int(x)) for y, x in workers}
+        for y, x in workers:
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dy == 0 and dx == 0:
+                        continue
+                    neighbor = ((int(y) + dy) % height, (int(x) + dx) % width)
+                    self.assertNotIn(neighbor, worker_set)
 
         self.assertFalse((field.energy < 0).any())
 
